@@ -9,12 +9,19 @@ import logging
 from typing import Any
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .backwash_tracker import BackwashTracker
 from .const import UNAVAILABLE_AFTER
 from .dosing_tracker import DosingTracker
 from .forecast import ConsumptionForecast
-from .protocol import CandidateEvent, DecodedData, FrameBuffer
+from .protocol import (
+    AsekoProtocolDecoder,
+    CandidateEvent,
+    DecodedData,
+    FrameBuffer,
+    TimeCorrectionAlarm,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _CAPTURE_LIMIT = 200
@@ -55,6 +62,8 @@ class AsekoCoordinator(DataUpdateCoordinator[DecodedData]):
         self._forwarding_lock = asyncio.Lock()
         self._stopping = False
         self._stop_task: asyncio.Task[None] | None = None
+        self._clock_alarm = TimeCorrectionAlarm()
+        self._clock_store = Store(hass, 1, f"aseko_asin_aqua_home.time_correction.{entry_id}")
         self.dosing_tracker = DosingTracker(hass, entry_id)
         self.backwash_tracker = BackwashTracker(hass, entry_id)
         self.forecast = ConsumptionForecast(hass)
@@ -63,6 +72,9 @@ class AsekoCoordinator(DataUpdateCoordinator[DecodedData]):
         await self.dosing_tracker.async_load()
         await self.backwash_tracker.async_load()
         await self.forecast.async_load()
+        saved = await self._clock_store.async_load()
+        if saved is not None:
+            self._clock_alarm.active = saved["active"] is True
         await self._async_day_changed(datetime.now(timezone.utc))
         self.server = await asyncio.start_server(
             self._accept_client,
@@ -144,6 +156,8 @@ class AsekoCoordinator(DataUpdateCoordinator[DecodedData]):
             self.server = None
 
         # Save after handlers stop mutating state, including their final frames.
+        if self.last_valid_frame is not None:
+            await self._clock_store.async_save(self._clock_alarm_state())
         await self.dosing_tracker.async_save()
         await self.backwash_tracker.async_save_if_dirty()
         await self.forecast.async_save(force=True)
@@ -208,9 +222,12 @@ class AsekoCoordinator(DataUpdateCoordinator[DecodedData]):
                 self._configure_parser(session.parser)
 
     def _new_parser(self) -> FrameBuffer:
-        parser = FrameBuffer()
+        parser = FrameBuffer(AsekoProtocolDecoder(time_correction_alarm=self._clock_alarm))
         self._configure_parser(parser)
         return parser
+
+    def _clock_alarm_state(self) -> dict[str, bool]:
+        return {"active": self._clock_alarm.active}
 
     def _configure_parser(self, parser: FrameBuffer) -> None:
         parser.configure(
@@ -341,7 +358,9 @@ class AsekoCoordinator(DataUpdateCoordinator[DecodedData]):
             while chunk := await reader.read(4096):
                 self._record_chunk(chunk, parser.pending_bytes)
                 await self._forward_chunk_to_cloud(session, chunk)
-                for decoded in parser.feed(chunk):
+                for decoded in parser.iter_feed(chunk):
+                    if self.data is None or self.data.errors["time_correction"] != self._clock_alarm.active:
+                        self._clock_store.async_delay_save(self._clock_alarm_state, 1)
                     now = datetime.now(timezone.utc)
                     self.last_valid_frame = now
                     relay_transition = self.dosing_tracker.observe_relays(

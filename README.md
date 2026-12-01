@@ -285,7 +285,12 @@ The individual alarm binary sensors remain available. The rapid pH-change alarm
 is decoded from the confirmed `data[12] & 0x04` bit. The time-correction alarm is
 derived locally from the calculated time deviation and the configurable threshold,
 not directly from the device error bit. The threshold can be set from 1 to 10
-minutes and defaults to 5 minutes.
+minutes and defaults to 5 minutes. The alarm turns on when the displayed absolute
+time deviation reaches the configured threshold. It clears when the deviation
+falls to one minute below that threshold or lower. For example, with the default
+setting it turns on at 5:00 and clears at 4:00. With a 1-minute threshold it
+clears at 0:00. Between the two limits the alarm retains its previous state,
+including across gateway reconnects and Home Assistant restarts.
 
 The buffer-tank alarm labels can optionally be shown as water-level labels. With
 the option disabled, the entities are named `Störung: Pufferbehälter leer` and

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import importlib.util
 from pathlib import Path
 import sys
@@ -338,6 +338,51 @@ def test_time_correction_threshold_is_configurable(monkeypatch):
     assert "set_time_recommended" not in default_result.sensors
     assert not default_result.errors["time_correction"]
     assert custom_result.errors["time_correction"]
+
+
+@pytest.mark.parametrize("threshold", [1, 5, 8, 10])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_clock_alarm_uses_displayed_seconds_and_one_minute_band(monkeypatch, threshold, direction):
+    wall_time = datetime(2026, 8, 16, 12, 0)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wall_time
+
+    monkeypatch.setattr(module, "datetime", FrozenDateTime)
+    decoder = AsekoProtocolDecoder(time_correction_threshold_minutes=threshold)
+    start = threshold * 60
+    clear = start - 60
+    for offset, expected in [(start - 1, False), (start, True), (start - 1, True),
+                             (clear + 1, True), (clear, False), (start - 1, False)]:
+        device = wall_time + timedelta(seconds=direction * offset)
+        payload = frame(**{"6": 26, "7": 8, "8": 16, "9": device.hour,
+                           "10": device.minute, "11": device.second, "13": 0x04})
+        decoded = decoder.decode(payload)
+        assert decoded.errors["time_correction"] is expected
+        assert ("Zeitkorrektur" in decoded.sensors["error_status"]) is expected
+        assert "Kein Durchfluss an den Sonden" in decoded.sensors["error_status"]
+
+
+def test_buffered_frames_follow_the_alarm_in_publication_order(monkeypatch):
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 8, 16, 12, 0)
+
+    monkeypatch.setattr(module, "datetime", FrozenDateTime)
+    alarm = module.TimeCorrectionAlarm()
+    first = FrameBuffer(AsekoProtocolDecoder(time_correction_alarm=alarm))
+    second = FrameBuffer(AsekoProtocolDecoder(time_correction_alarm=alarm))
+
+    def at(minute, second):
+        return wire_frame(**{"6": 26, "7": 8, "8": 16, "9": 11, "10": minute, "11": second})
+
+    batch = first.iter_feed(at(55, 0) + at(55, 30))
+    assert next(batch).errors["time_correction"]
+    assert not second.feed(at(56, 0))[0].errors["time_correction"]
+    assert not next(batch).errors["time_correction"]
 
 
 def test_time_correction_ignores_device_error_bit_below_threshold(monkeypatch):

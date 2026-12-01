@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -88,6 +89,20 @@ class StatusState:
 
 
 @dataclass(slots=True)
+class TimeCorrectionAlarm:
+    """Apply a one-minute hysteresis band to the absolute clock deviation."""
+
+    active: bool = False
+
+    def update(self, deviation_seconds: int, threshold_seconds: int) -> bool:
+        if deviation_seconds >= threshold_seconds:
+            self.active = True
+        elif deviation_seconds <= threshold_seconds - 60:
+            self.active = False
+        return self.active
+
+
+@dataclass(slots=True)
 class DecodedData:
     """Decoded controller update."""
 
@@ -161,9 +176,12 @@ class FrameBuffer:
 
     def feed(self, chunk: bytes) -> list[DecodedData]:
         """Append a TCP chunk and return only synchronized, validated updates."""
+        return list(self.iter_feed(chunk))
+
+    def iter_feed(self, chunk: bytes) -> Iterator[DecodedData]:
+        """Decode each frame just before its state is published."""
         self.events = []
         self._buffer.extend(chunk)
-        updates: list[DecodedData] = []
         while len(self._buffer) >= FRAME_HEADER_LENGTH + BLOCK_ID_OFFSET + 1:
             start = self._find_possible_start()
             if start is None:
@@ -239,9 +257,8 @@ class FrameBuffer:
                     payload_hex,
                 )
             )
-            updates.append(decoded)
             del self._buffer[:BINARY_WIRE_FRAME_LENGTH]
-        return updates
+            yield decoded
 
     def _find_possible_start(self) -> int | None:
         last_start = len(self._buffer) - (FRAME_HEADER_LENGTH + BLOCK_ID_OFFSET + 1)
@@ -352,6 +369,7 @@ class AsekoProtocolDecoder:
         water_level_offset: int = DEFAULT_WATER_LEVEL_OFFSET,
         water_level_error_labels: bool = False,
         time_correction_threshold_minutes: int = DEFAULT_TIME_CORRECTION_THRESHOLD_MINUTES,
+        time_correction_alarm: TimeCorrectionAlarm | None = None,
     ) -> None:
         self.configure(
             max_chlorine=max_chlorine,
@@ -362,6 +380,7 @@ class AsekoProtocolDecoder:
         self._air_temperature: float | None = None
         self._water_temperature: float | None = None
         self._status = StatusState()
+        self._time_correction_alarm = time_correction_alarm or TimeCorrectionAlarm()
 
     def configure(
         self,
@@ -438,11 +457,10 @@ class AsekoProtocolDecoder:
                 datetime.now().astimezone().replace(tzinfo=None) - device_datetime
             ).total_seconds()
         )
-        time_correction_recommended = (
-            deviation_seconds > self._time_correction_threshold_seconds
-        )
         errors = self._decode_errors(data)
-        errors["time_correction"] = time_correction_recommended
+        errors["time_correction"] = self._time_correction_alarm.update(
+            int(deviation_seconds), self._time_correction_threshold_seconds
+        )
         sensors: dict[str, Any] = {
             "ph": self._word(data, 14) / 100,
             "chlorine": self._word(data, 16) / 100,

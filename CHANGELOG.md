@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.14
+
+- Turn on the time-correction alarm at the configured threshold and clear it
+  one minute below that threshold. The default is on at 5:00 and off at 4:00
+  of displayed clock deviation. The binary sensor and combined error status
+  follow the same rule.
+- Remember an active time-correction alarm across gateway reconnects and
+  Home Assistant restarts. A change to the threshold takes effect on the next
+  valid reading.
+
 ## 1.0.13
 
 - Replace the deprecated concentration constant with

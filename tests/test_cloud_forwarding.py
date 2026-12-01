@@ -45,6 +45,9 @@ class FakeStore:
     async def async_save(self, data):
         self.saved = data
 
+    def async_delay_save(self, get_data, delay):
+        self.saved = get_data()
+
 
 def install_homeassistant_stubs(monkeypatch):
     homeassistant = types.ModuleType("homeassistant")
@@ -387,7 +390,7 @@ def test_protocol_options_update_active_parser_without_reload(modules):
     init = modules["init"]
     protocol = modules["protocol"]
     entry = types.SimpleNamespace(
-        data={},
+        data={"forward_enabled": False},
         options={
             "max_chlorine": 8.0,
             "water_level_offset": 12,
@@ -969,6 +972,57 @@ class ChunkReader:
         if self.chunks:
             return self.chunks.pop(0)
         return b""
+
+
+def test_time_alarm_survives_reconnect_and_restart_and_uses_live_setting(modules, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    protocol = modules["protocol"]
+    wall_time = datetime(2026, 8, 16, 12, 0)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wall_time
+
+    monkeypatch.setattr(protocol, "datetime", FrozenDateTime)
+    monkeypatch.setattr(asyncio, "start_server", AsyncMock(return_value=FakeServer()))
+
+    async def read_drift(coord, seconds):
+        clock = wall_time - timedelta(seconds=seconds)
+        payload = wire_frame(protocol, **{"6": 26, "7": 8, "8": 16, "9": clock.hour,
+                                         "10": clock.minute, "11": clock.second})
+        await coord._handle_client(ChunkReader(payload), FakeWriter())
+        return coord.data.errors["time_correction"]
+
+    async def run():
+        coord = coordinator(modules)
+        await coord.async_start()
+        assert await read_drift(coord, 300)
+        assert coord._clock_store.saved == {"active": True}
+        assert await read_drift(coord, 299)
+        await coord.async_stop()
+
+        restarted = coordinator(modules)
+        restarted._clock_store.async_load = AsyncMock(return_value=coord._clock_store.saved)
+        await restarted.async_start()
+        assert await read_drift(restarted, 270)
+        session, _ = add_session(restarted, modules["coordinator"])
+        session.parser = restarted._new_parser()
+        entry = types.SimpleNamespace(data=restarted.options.copy(),
+                                      options={"time_correction_threshold_minutes": 8},
+                                      entry_id="entry-1")
+        hass = types.SimpleNamespace(data={modules["init"].DOMAIN: {"entry-1": restarted}})
+        await modules["init"]._reload(hass, entry)
+        assert not await read_drift(restarted, 420)
+        assert restarted._clock_store.saved == {"active": False}
+        assert not await read_drift(restarted, 479)
+        assert await read_drift(restarted, 480)
+        assert await read_drift(restarted, 421)
+        assert not await read_drift(restarted, 420)
+        await restarted.async_stop()
+
+    asyncio.run(run())
 
 
 def test_local_decoded_sensor_updates_continue_when_cloud_connection_fails(
